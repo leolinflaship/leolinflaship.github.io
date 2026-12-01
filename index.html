@@ -1,0 +1,67 @@
+<!doctype html><html lang=ja><head><meta charset=utf-8><title>プロキシ環境でChocolateyを使う：choco config・--proxy・環境変数・インストールスクリプトの設定まとめ</title></head><body>
+<p>Leo Lin（<a href="https://www.flaship.com">FlashIP</a> プロダクトマネージャー、シンガポール）。開示：筆者はプロキシサービスを提供するFlashIPに勤務しています。</p>
+<p>社内ネットワークのWindows端末でChocolateyを使おうとすると、インストールの時点で <code>(407) Proxy Authentication Required</code> が出たり、<code>choco install</code> がパッケージの取得はできたのに、その後のインストーラーのダウンロードで止まったりすることがあります。Chocolateyにはプロキシ設定の仕組みがきちんと用意されていますが、「どこで」「どの順番で」設定が読まれるのかを知らないと、設定したつもりなのに効いていない、という状態になりがちです。</p>
+<p>この記事は、Chocolateyの公式ドキュメント（プロキシ設定ガイドと <code>choco config</code> コマンドのリファレンス）、chocolatey/chocoリポジトリのソースコード（2026年11月時点のdevelopブランチ。最新の安定版は2.7.5）、そして公式のインストールスクリプト <code>install.ps1</code> を確認して書いています。例の <code>proxy.example.co.jp:8080</code> は自分の環境のプロキシに置き換えてください。</p>
+<h2>1. 通信しているのは誰か</h2>
+<p>Chocolateyでネットワークに出ていく通信は、大きく3つに分かれます。</p>
+<ul>
+<li><strong>インストールスクリプト（install.ps1）</strong>：Chocolatey本体をダウンロードしてインストールする最初のPowerShellスクリプトです。</li>
+<li><strong>choco本体</strong>：パッケージ（.nupkg）の検索やダウンロードを行います。内部はNuGetのクライアントで、.NET Framework 4.8上で動いています。</li>
+<li><strong>パッケージのインストールスクリプト</strong>：多くのパッケージは、<code>chocolateyInstall.ps1</code> の中でヘルパー関数（<code>Install-ChocolateyPackage</code> など）を使い、ソフトウェアの配布元から実際のインストーラーを別途ダウンロードします。このダウンロードは <code>Get-WebFile</code> というヘルパーが担当しています。</li>
+</ul>
+<p>この3つは設定の読み方が少しずつ違うので、順番に見ていきます。</p>
+<h2>2. Chocolatey本体のインストール</h2>
+<p>公式ガイドでは、プロキシの内側からインストールする場合、<code>install.ps1</code> をいったんローカルに保存し、管理者権限のPowerShellで環境変数を設定してから実行する手順が紹介されています。</p>
+<pre><code>$env:chocolateyProxyLocation = 'http://proxy.example.co.jp:8080'
+# 認証が必要なプロキシの場合のみ
+$env:chocolateyProxyUser = 'CORP\taro'
+$env:chocolateyProxyPassword = '********'
+&amp; "C:\Temp\install.ps1"</code></pre>
+<p>ドメインアカウントを使う場合は、ユーザー名に <code>CORP\taro</code> のようなドメインのプレフィックスが必要になることがあります。ユーザーとパスワードを明示しない場合、スクリプトはWindowsの既定の資格情報をプロキシに渡そうとします。逆に、<code>chocolateyProxyLocation</code> などが設定されていてもスクリプトに無視させたい場合は、<code>$env:chocolateyIgnoreProxy = 'true'</code> を設定します。</p>
+<p>注意点として、ここで設定した環境変数は、そのPowerShellセッションの中でしか有効ではありません。<code>install.ps1</code> が <code>choco config</code> にプロキシ設定を書き込むわけではないので、インストール後の <code>choco</code> のために、次の章の設定を別途行う必要があります。</p>
+<h2>3. chocoの設定：4つの優先順位</h2>
+<p>公式ドキュメントによると、Chocolateyは次の順番でプロキシ設定を適用します。</p>
+<ol>
+<li>コマンドライン引数</li>
+<li>Chocolateyの設定（<code>choco config</code>）</li>
+<li>環境変数</li>
+<li>システムに設定されたプロキシ</li>
+</ol>
+<h3>恒久的に設定する：choco config</h3>
+<p>普段使いでいちばん確実なのは <code>choco config</code> で明示的に設定する方法です。設定は既定で <code>C:\ProgramData\chocolatey\config\chocolatey.config</code> に保存されるため、管理者権限で実行します。</p>
+<pre><code>choco config set --name proxy --value http://proxy.example.co.jp:8080
+choco config set --name proxyUser --value 'CORP\taro'
+choco config set --name proxyPassword --value '********'
+choco config set --name proxyBypassList --value 'localhost,.*\.corp\.example\.co\.jp'
+choco config set --name proxyBypassOnLocal --value true</code></pre>
+<p>必須なのは <code>proxy</code> だけです。<code>proxyUser</code> と <code>proxyPassword</code> は、両方そろっているときだけ認証情報として使われます。ドキュメントには、<code>proxyPassword</code> は設定ファイルの中で暗号化して保存されると書かれています。設定を確認するときは <code>choco config get proxy</code>、消すときは <code>choco config unset proxy</code> です。</p>
+<h3>一時的に設定する：--proxy オプション</h3>
+<p>CI のジョブなどで1回だけ別のプロキシを使いたい場合は、各コマンドにオプションを付けます。</p>
+<pre><code>choco install git -y --proxy="http://proxy.example.co.jp:8080" --proxy-bypass-list="localhost"</code></pre>
+<p><code>--proxy-user</code>、<code>--proxy-password</code>、<code>--proxy-bypass-on-local</code> も用意されていて、コマンドラインの指定は設定ファイルより優先されます。ただし、パスワードをコマンドラインに書くとシェルの履歴やログに残りやすいので、認証情報は <code>choco config</code> 側に置いておくほうが安全です。</p>
+<h3>環境変数とシステムプロキシ</h3>
+<p><code>choco config</code> にもコマンドラインにもプロキシがない場合、Chocolateyは環境変数 <code>https_proxy</code>、なければ <code>http_proxy</code> を読みます。<code>no_proxy</code> はバイパスリストとして扱われます。ソースコードを見ると、これらの環境変数は設定ファイルの <code>proxy</code> が空のときにだけ使われる作りになっています。</p>
+<p>どれも設定されていなければ、Windowsのシステムプロキシ（「インターネット オプション」などで設定されたもの）がそのまま使われます。ただし公式ドキュメントは、この方法ではバイパスリストが効かない場合があるとして、明示的な設定を推奨しています。</p>
+<h2>4. バイパスリストは「正規表現」</h2>
+<p>ここはハマりやすいポイントです。<code>proxyBypassList</code> と <code>no_proxy</code> は、カンマ区切りの<strong>正規表現</strong>のリストとして扱われます。一般的な <code>no_proxy</code> のように <code>.corp.example.co.jp</code> と書いても、意図どおりにマッチするとは限りません。</p>
+<p>ソースを見ると、choco本体（NuGetの通信）では <code>*</code> を <code>.*</code> に置き換えてから使っていますが、パッケージ用のヘルパー <code>Get-WebFile</code> ではリストをそのまま.NETの <code>WebProxy.BypassList</code> に渡しています。どちらでも同じように動かしたいなら、先頭に <code>*</code> を書くワイルドカード形式は避けて、<code>.*\.corp\.example\.co\.jp</code> のような正規表現で書いておくのが無難です。</p>
+<p>また、社内のNuGetリポジトリ（Nexus や ProGet など）をソースとして使っていて、そこだけ直接つなぎたい場合は、ソース単位でプロキシを無効にできます。</p>
+<pre><code>choco source add --name internal --source https://nuget.corp.example.co.jp/repository/choco/ --bypass-proxy</code></pre>
+<h2>5. パッケージのスクリプトにも設定が渡る</h2>
+<p>choco本体のプロキシ設定は、パッケージのインストールスクリプトにも引き継がれます。ソースコードでは、明示的なプロキシが設定されていると、chocoが <code>chocolateyProxyLocation</code>、<code>chocolateyProxyUser</code>、<code>chocolateyProxyPassword</code>、<code>chocolateyProxyBypassList</code>、<code>chocolateyProxyBypassOnLocal</code> といった環境変数をセットし、<code>Get-WebFile</code> がそれを読んで <code>WebProxy</code> を組み立てます。同時に <code>http_proxy</code>・<code>https_proxy</code>（バイパスリストがあれば <code>no_proxy</code> も）もセットされるので、スクリプトから呼ばれる外部ツールにもプロキシが伝わりやすくなっています。</p>
+<p>明示的な設定がない場合、<code>Get-WebFile</code> はシステムプロキシを使います。ログに <code>Using explicit proxy server '...'</code> と出るか <code>Using system proxy server '...'</code> と出るかで、どちらが使われたのかが分かります。<code>choco install パッケージ名 -d</code> でデバッグ出力を有効にすると、choco本体側の <code>Using proxy server '...'</code> というメッセージも確認できます。</p>
+<p>注意したいのは、パッケージのインストーラーはChocolateyのサーバーではなく、ソフトウェアの配布元（GitHub や各ベンダーのサイト）からダウンロードされることが多い点です。プロキシのURLフィルタで許可しているのがcommunity.chocolatey.orgだけだと、パッケージは取得できてもインストーラーで失敗します。</p>
+<h2>6. TLSインスペクションと証明書</h2>
+<p>プロキシがTLSインスペクションを行っている場合、<code>Could not establish trust relationship for the SSL/TLS secure channel</code> のようなエラーになります。Chocolateyは.NET Framework上で動いているため、証明書の検証にはWindowsの証明書ストアが使われます。社内CAの証明書を、ローカルコンピューターの「信頼されたルート証明機関」に登録してください。公式ガイドでも、ルート証明書が足りない場合はこのストアに追加するよう案内されています。</p>
+<p>なお、公式ドキュメントでは、SOCKSプロキシについては「動くかもしれないが、まだ検証されていない」とされています。基本はHTTPプロキシを使うと考えておくのがよいでしょう。</p>
+<h2>まとめ</h2>
+<ol>
+<li>本体のインストールは <code>chocolateyProxyLocation</code> などの環境変数を設定して <code>install.ps1</code> を実行</li>
+<li>インストール後は <code>choco config set --name proxy</code> で明示的に設定（認証情報もここに）</li>
+<li>優先順位はコマンドライン → <code>choco config</code> → 環境変数 → システムプロキシ</li>
+<li>バイパスリストは正規表現。社内ソースは <code>--bypass-proxy</code> も検討</li>
+<li>インストーラーの配布元ドメインもプロキシで許可されているか確認</li>
+<li>TLSインスペクションがあるなら社内CAをWindowsの信頼されたルートに登録</li>
+</ol>
+<p>社内プロキシではなく、海外リージョンからのダウンロードの挙動を確認するなどの目的で外部のHTTPプロキシを使う場合も、Chocolatey側の設定方法は同じです。用途に合ったプロキシの種類については <a href="https://www.flaship.com">FlashIP</a> のサイトでも紹介しています。</p>
+</body></html>

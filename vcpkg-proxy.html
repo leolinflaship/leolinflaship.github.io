@@ -1,0 +1,55 @@
+<!doctype html><html lang=pt-BR><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>vcpkg atrás de um proxy: HTTPS_PROXY, NO_PROXY, cache de assets e certificados corporativos</title></head><body>
+<p>Leo Lin (<a href="https://www.flaship.com">FlashIP</a>, Product Manager, Singapura). Aviso: o autor trabalha na FlashIP, uma empresa que oferece serviços de proxy.</p>
+<p>Em muitas redes corporativas o <code>vcpkg install</code> falha no meio de um download, ou o <code>bootstrap-vcpkg</code> nem consegue baixar o executável. A boa notícia é que o vcpkg não tem uma configuração de proxy própria e escondida: ele segue as variáveis de ambiente padrão. O problema é que há vários programas diferentes fazendo download, e cada um tem as suas regras.</p>
+<p>Este artigo se baseia na documentação oficial do vcpkg no Microsoft Learn, no código-fonte do vcpkg-tool (release 2026-10-29), nos scripts de bootstrap do repositório microsoft/vcpkg e na documentação do curl e do Git. Nos exemplos, troque <code>proxy.empresa.com.br:3128</code> pelo endereço do seu proxy.</p>
+<h2>1. Quem faz as conexões?</h2>
+<p>O tráfego de rede sai de quatro lugares:</p>
+<ul>
+<li><strong>O bootstrap.</strong> No Linux e no macOS, o <code>bootstrap-vcpkg.sh</code> baixa o executável com o programa <code>curl</code>. No Windows, o <code>bootstrap-vcpkg.bat</code> usa um pequeno utilitário chamado <code>tls12-download.exe</code>.</li>
+<li><strong>O próprio vcpkg.</strong> Os downloads de código-fonte, ferramentas e patches (os "assets") são feitos com a libcurl. Isso inclui os portfiles, porque <code>vcpkg_download_distfile</code> chama <code>vcpkg x-download</code>.</li>
+<li><strong>O Git.</strong> O registro padrão e os registros customizados são repositórios Git, então <code>git fetch</code> também precisa passar pelo proxy.</li>
+<li><strong>As ferramentas de build</strong>, como o CMake, que às vezes baixam arquivos por conta própria durante a compilação de um port.</li>
+</ul>
+<h2>2. O caso normal: variáveis de ambiente</h2>
+<p>Para a maioria das situações, basta isto:</p>
+<pre><code>export http_proxy=http://proxy.empresa.com.br:3128
+export HTTPS_PROXY=http://proxy.empresa.com.br:3128
+export NO_PROXY=localhost,127.0.0.1,.empresa.interna
+./vcpkg install fmt</code></pre>
+<p>Repare na capitalização. A documentação do curl diz que, para HTTP, a variável lida é <code>http_proxy</code> em minúsculas, enquanto para HTTPS vale <code>HTTPS_PROXY</code> (a forma minúscula também funciona). No Windows isso não importa, porque as variáveis de ambiente não diferenciam maiúsculas de minúsculas.</p>
+<p>O esquema também importa: mesmo em <code>HTTPS_PROXY</code>, o endereço quase sempre começa com <code>http://</code>, porque o cliente abre uma conexão simples com o proxy e passa o TLS por um túnel <code>CONNECT</code>. A própria mensagem de erro do vcpkg alerta para esse engano. Use <code>http://</code> e uma porta explícita.</p>
+<p>No PowerShell:</p>
+<pre><code>$env:HTTP_PROXY = "http://proxy.empresa.com.br:3128"
+$env:HTTPS_PROXY = "http://proxy.empresa.com.br:3128"
+$env:NO_PROXY = "localhost,127.0.0.1,.empresa.interna"
+.\bootstrap-vcpkg.bat</code></pre>
+<p>O <code>tls12-download.exe</code> lê <code>HTTPS_PROXY</code> e <code>NO_PROXY</code>. Se <code>HTTPS_PROXY</code> não estiver definida, ele usa o proxy configurado nas opções de Internet do Windows.</p>
+<h2>3. O ambiente de build no Windows</h2>
+<p>No Windows, o vcpkg compila os ports num ambiente "limpo": só uma lista fixa de variáveis é repassada aos processos de build. Essa lista inclui <code>http_proxy</code>, <code>https_proxy</code> e <code>no_proxy</code> (comparadas sem diferenciar maiúsculas de minúsculas), então o proxy chega ao CMake. Se nenhuma dessas variáveis estiver definida, o vcpkg lê o proxy das configurações do Windows e define <code>HTTP(S)_PROXY</code> para os processos de build. O log mostra isso numa linha <code>-- Automatically setting HTTP(S)_PROXY ...</code>.</p>
+<p>Outras variáveis, como <code>CURL_CA_BUNDLE</code>, não estão nessa lista. Para repassá-las, use <code>VCPKG_KEEP_ENV_VARS</code>, uma lista separada por <code>;</code>:</p>
+<pre><code>$env:VCPKG_KEEP_ENV_VARS = "CURL_CA_BUNDLE"</code></pre>
+<p>Segundo a documentação, as variáveis mantidas dessa forma não entram no cálculo do ABI dos pacotes.</p>
+<h2>4. Git e registros</h2>
+<p>O Git lê <code>http_proxy</code>, <code>https_proxy</code> e <code>all_proxy</code>. Se você preferir não depender do ambiente, configure o proxy direto no Git:</p>
+<pre><code>git config --global http.proxy http://proxy.empresa.com.br:3128</code></pre>
+<p>Isso vale também para os registros declarados no <code>vcpkg-configuration.json</code>.</p>
+<h2>5. Inspeção TLS e certificados da empresa</h2>
+<p>Se o proxy faz inspeção TLS, os downloads falham com erros de certificado. Para os downloads do vcpkg, a documentação oficial define <code>CURL_CA_BUNDLE</code>: o caminho de um arquivo de CA usado nos downloads HTTPS. Ele precisa conter as CAs públicas e a CA da empresa, não só a CA interna:</p>
+<pre><code>sudo cp ca-empresa.crt /usr/local/share/ca-certificates/
+sudo update-ca-certificates
+export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt</code></pre>
+<p>Para o Git, use <code>http.sslCAInfo</code> (ou <code>GIT_SSL_CAINFO</code>). No Windows, há uma opção a mais no código do vcpkg-tool: definir <code>VCPKG_SSL_REVOKE_BEST_EFFORT=1</code> ativa <code>CURLSSLOPT_REVOKE_BEST_EFFORT</code>. O comentário no código diz que isso corrige erros do Schannel quando a lista de revogação não está acessível através do proxy. Ela ainda não aparece na página de variáveis de ambiente. E não desative a verificação TLS.</p>
+<h2>6. Quando o proxy não basta: cache de assets</h2>
+<p>Em redes muito restritas, a saída mais robusta é espelhar os assets. O recurso experimental de asset caching aceita <code>X_VCPKG_ASSET_SOURCES</code> (ou <code>--x-asset-sources</code>), uma lista de fontes separada por <code>;</code>:</p>
+<pre><code>export X_VCPKG_ASSET_SOURCES="clear;x-azurl,https://artefatos.empresa.com.br/vcpkg/,,read;x-block-origin"</code></pre>
+<p>Com <code>x-azurl</code>, o vcpkg tenta primeiro o espelho, depois a URL original e, se tiver permissão de escrita, grava o arquivo no espelho. <code>x-block-origin</code> impede o acesso à URL original, e <code>x-script</code> permite delegar o download a um comando próprio. <code>VCPKG_DOWNLOADS</code> define uma pasta de downloads compartilhada.</p>
+<h2>Checklist</h2>
+<ol>
+<li>Defina <code>http_proxy</code> e <code>HTTPS_PROXY</code> (e <code>NO_PROXY</code>) com <code>http://</code> e uma porta explícita.</li>
+<li>No Windows, confira no log se o vcpkg usou as variáveis ou o proxy do sistema.</li>
+<li>Configure <code>http.proxy</code> no Git, se necessário.</li>
+<li>Com inspeção TLS, use um bundle completo em <code>CURL_CA_BUNDLE</code> e repasse-o com <code>VCPKG_KEEP_ENV_VARS</code> no Windows.</li>
+<li>Em redes fechadas, use <code>X_VCPKG_ASSET_SOURCES</code>.</li>
+</ol>
+<p>As mesmas regras valem quando você usa um proxy HTTP externo, por exemplo para testar como os downloads de pacotes se comportam a partir de outra região. Para saber mais sobre os diferentes tipos de servidores proxy, visite o site da <a href="https://www.flaship.com">FlashIP</a>.</p>
+</body></html>

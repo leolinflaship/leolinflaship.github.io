@@ -1,0 +1,79 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>プロキシ環境で Android 開発環境を動かす：sdkmanager・Android Studio・Gradle の設定と社内 CA 証明書の登録</title><style>body{max-width:760px;margin:2em auto;padding:0 1em;font-family:sans-serif;line-height:1.7}pre{background:#f4f4f4;padding:1em;overflow:auto}</style></head><body><h1>プロキシ環境で Android 開発環境を動かす：sdkmanager・Android Studio・Gradle の設定と社内 CA 証明書の登録</h1><p><em>リオ・リン（Leo Lin）／<a href="https://www.flaship.com">FlashIP</a> プロダクトマネージャー（シンガポール）。開示：筆者はプロキシサービスを提供する FlashIP に勤務しています。</em></p>
+<p>社内ネットワークや CI サーバーで Android のビルド環境を用意すると、「Android Studio の SDK Manager は動くのに、ターミナルの <code>sdkmanager</code> はタイムアウトする」「IDE では同期できるのに、CI の <code>./gradlew</code> だけ依存関係を取得できない」といった状況によく出会います。原因はたいてい単純で、sdkmanager、Android Studio 本体、Gradle（とその JVM）がそれぞれ別の場所からプロキシ設定を読んでいるからです。本記事では、Android Developers の公式ドキュメント（sdkmanager、Configure Android Studio）と Gradle User Manual の Networking / Build Environment の章、そして Android SDK Command-line Tools 22.0 の実際の挙動をもとに、設定箇所を一つずつ整理します（2026年12月2日確認）。例として、社内プロキシを <code>proxy.example.co.jp:8080</code> とします。</p>
+<h2>1. sdkmanager：3 つのオプションはセットで指定する</h2>
+<p>公式ドキュメントに載っているプロキシ関連オプションは次の 4 つです。</p>
+<ul>
+<li><code>--proxy={http | socks}</code>：プロキシの種類。<code>http</code> は HTTP/FTP などの上位プロトコル用、<code>socks</code> は SOCKS（v4/v5）用</li>
+<li><code>--proxy_host=</code>：プロキシの IP アドレスまたはホスト名</li>
+<li><code>--proxy_port=</code>：ポート番号</li>
+<li><code>--no_https</code>：すべての接続を HTTPS ではなく HTTP で行う</li>
+</ul>
+<pre><code class="language-bash">sdkmanager --list --proxy=http --proxy_host=proxy.example.co.jp --proxy_port=8080
+sdkmanager &quot;platform-tools&quot; &quot;platforms;android-36&quot; \
+  --proxy=socks --proxy_host=10.0.0.5 --proxy_port=1080
+</code></pre>
+<p>注意したいのは、<code>--proxy</code>、<code>--proxy_host</code>、<code>--proxy_port</code> のどれか一つだけを指定するとエラーになる点です。実際に <code>--proxy=http</code> だけを付けて実行すると、<code>All of --proxy_host=, --proxy_port=, and --proxy= must be specified if any are.</code> と表示されて終了します。また、ユーザー名やパスワードを渡すオプションはありません。認証付きプロキシしかない環境では、認証を肩代わりするローカルの中継プロキシ（cntlm など）を立て、sdkmanager にはそちらを指定するのが現実的です。</p>
+<p><code>--no_https</code> は「プロキシを使う」という意味ではなく、通信を平文の HTTP に切り替えるオプションです。TLS を通さないプロキシしかない古い環境向けの回避策なので、改ざん検知の観点からも常用は避け、まずは後述する CA 証明書の登録で解決することをおすすめします。</p>
+<h3>環境変数 HTTPS_PROXY も読まれる</h3>
+<p>公式ページには書かれていませんが、cmdline-tools 22.0 の sdkmanager は、<code>--proxy_host</code> が指定されていない場合に環境変数 <code>HTTPS_PROXY</code>（未設定なら <code>HTTP_PROXY</code>）を読みます。<code>--no_https</code> 付きのときは <code>HTTP_PROXY</code> だけを見ます。筆者が確認した範囲では、次の点に気をつける必要があります。</p>
+<ul>
+<li>読まれるのは大文字の変数名だけで、<code>NO_PROXY</code> による除外は行われません。</li>
+<li>URL のスキームは <code>http://</code> または <code>https://</code> にしてください。<code>socks5://127.0.0.1:1080</code> を設定すると <code>unknown protocol: socks5</code> で起動直後に失敗します。SOCKS を使いたい場合は <code>--proxy=socks</code> を明示します。</li>
+<li>シェルに不要な <code>HTTPS_PROXY</code> が残っていて直接つなぎたいときは、ヘルプに載っていない <code>--no_proxy</code> オプションで環境変数を無視できます（22.0 で確認）。</li>
+</ul>
+<p>なお、公式ドキュメントでは sdkmanager は非推奨となり、Android CLI の <code>android sdk</code> コマンドへの移行が案内されています。既存の CI スクリプトはしばらく sdkmanager のまま動きますが、新規に組む場合は移行先のドキュメントもあわせて確認してください。</p>
+<h2>2. Android Studio：HTTP Proxy 設定画面</h2>
+<p>IDE 本体（SDK Manager、プラグイン、アップデート確認など）のプロキシは、<strong>File &gt; Settings</strong>（macOS では <strong>Android Studio &gt; Settings</strong>）の <strong>Appearance &amp; Behavior &gt; System Settings &gt; HTTP Proxy</strong> で設定します。PAC ファイルを使う社内なら「Auto-detect proxy settings」、そうでなければ「Manual proxy configuration」で HTTP か SOCKS を選び、ホスト、ポート、除外ホスト（No proxy for）、必要なら認証情報を入力します。「Check connection」で疎通確認ができるので、ここで <code>https://dl.google.com</code> などを試しておくと切り分けが楽になります。</p>
+<p>公式ドキュメントには「Android Studio を使っている場合、HTTP Proxy 画面の設定が <code>gradle.properties</code> のプロキシ設定より優先される」と明記されています。言い換えると、IDE 上でビルドが通っていても、同じ設定がコマンドラインの Gradle に引き継がれているとは限りません。IDE から Gradle 用の設定を <code>gradle.properties</code> に書き込むよう提案されることもありますが、CI では次の節の設定を明示的に用意しておくのが確実です。</p>
+<h2>3. Gradle：gradle.properties の systemProp</h2>
+<p>Gradle は環境変数 <code>HTTP_PROXY</code> を読みません。プロキシは JVM の標準システムプロパティで指定し、<code>gradle.properties</code> に <code>systemProp.</code> を付けて書きます。</p>
+<pre><code class="language-properties">systemProp.http.proxyHost=proxy.example.co.jp
+systemProp.http.proxyPort=8080
+systemProp.https.proxyHost=proxy.example.co.jp
+systemProp.https.proxyPort=8080
+# https 用の nonProxyHosts は存在しない（http 側が両方に効く）
+systemProp.http.nonProxyHosts=localhost|127.0.0.1|*.example.co.jp
+# 認証が必要な場合
+#systemProp.https.proxyUser=userid
+#systemProp.https.proxyPassword=password
+#systemProp.http.auth.ntlm.domain=DOMAIN
+</code></pre>
+<p>ポイントは三つあります。第一に、HTTP と HTTPS は別設定です。Maven Central や Google Maven リポジトリは HTTPS なので、<code>https.*</code> を忘れると依存関係の取得だけが失敗します。第二に、除外リストは <code>http.nonProxyHosts</code> だけで、<code>|</code> 区切り、先頭か末尾に <code>*</code> が使えます。Gradle のドキュメントでも、HTTPS の例に <code>http.nonProxyHosts</code> を書いたうえで「タイポではない」と注記しています。第三に、SOCKS の場合は <code>systemProp.socksProxyHost</code> と <code>systemProp.socksProxyPort</code> を使います。</p>
+<p>ファイルの置き場所にも優先順位があります。Gradle はユーザーディレクトリ（<code>GRADLE_USER_HOME</code>、通常は <code>~/.gradle</code>）の <code>gradle.properties</code> を最優先し、次にプロジェクトルート、最後に Gradle 本体のディレクトリを参照します。パスワードをリポジトリにコミットしないためにも、認証情報は <code>~/.gradle/gradle.properties</code> に置きましょう。Gradle Wrapper のディストリビューションのダウンロードも同じ設定でプロキシを通ります（<code>gradle-wrapper.properties</code> には書きません）。設定を変えた後は、古いデーモンが残らないよう <code>./gradlew --stop</code> を実行してから再ビルドすると確実です。</p>
+<h2>4. 社内 CA 証明書を JDK の cacerts に登録する</h2>
+<p>TLS を復号して検査するプロキシの配下では、Gradle や sdkmanager が <code>PKIX path building failed</code> や <code>unable to find valid certification path to requested target</code> で失敗します。これはプロキシの設定ミスではなく、JDK が社内のルート CA を信頼していないことが原因です。JDK 9 以降の keytool なら <code>-cacerts</code> で既定のトラストストアを直接指定できます。</p>
+<pre><code class="language-bash"># Gradle / sdkmanager を動かしている JDK の keytool を使う
+&quot;$JAVA_HOME/bin/keytool&quot; -importcert -cacerts \
+  -alias example-corp-root -file corp-root-ca.pem \
+  -storepass changeit -noprompt
+&quot;$JAVA_HOME/bin/keytool&quot; -list -cacerts -alias example-corp-root -storepass changeit
+</code></pre>
+<p><code>changeit</code> は cacerts の既定パスワードです。よくある失敗は、登録した JDK と実際にビルドで使われている JDK が違うケースです。Android Studio のビルドは、<strong>Settings &gt; Build, Execution, Deployment &gt; Build Tools &gt; Gradle</strong> の「Gradle JDK」で選ばれた JDK（同梱の JetBrains Runtime であることが多い）で動きます。同梱 JDK は Android Studio の更新で入れ替わり、登録した証明書が消えることがあるため、別の場所にトラストストアを用意して <code>systemProp.javax.net.ssl.trustStore</code> と <code>systemProp.javax.net.ssl.trustStorePassword</code> で指定する方法も検討してください。</p>
+<h2>5. CI での設定例</h2>
+<p>CI ランナーには <code>HTTPS_PROXY</code> が設定済みのことが多いものの、前述のとおり Gradle はそれを読みません。ジョブの最初で Gradle 用の設定を生成しておくと、どの CI でも同じ形で使えます。</p>
+<pre><code class="language-bash">mkdir -p &quot;${GRADLE_USER_HOME:-$HOME/.gradle}&quot;
+cat &gt;&gt; &quot;${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties&quot; &lt;&lt;PROPS
+systemProp.http.proxyHost=proxy.example.co.jp
+systemProp.http.proxyPort=8080
+systemProp.https.proxyHost=proxy.example.co.jp
+systemProp.https.proxyPort=8080
+systemProp.http.nonProxyHosts=localhost|*.example.co.jp
+PROPS
+
+export HTTPS_PROXY=http://proxy.example.co.jp:8080   # sdkmanager 用
+yes | sdkmanager --licenses
+sdkmanager &quot;platform-tools&quot; &quot;build-tools;36.0.0&quot;
+./gradlew assembleDebug
+</code></pre>
+<p>単発で試すだけなら、<code>./gradlew -Dhttps.proxyHost=proxy.example.co.jp -Dhttps.proxyPort=8080 assembleDebug</code> のようにコマンドラインで渡すこともできます。コマンドラインの指定は <code>gradle.properties</code> より優先されます。sdkmanager の起動スクリプトは <code>JAVA_OPTS</code> と <code>SDKMANAGER_OPTS</code> を JVM オプションとして渡すので、別のトラストストアを使う場合は <code>SDKMANAGER_OPTS="-Djavax.net.ssl.trustStore=/path/to/truststore.jks"</code> のように指定できます。</p>
+<h2>6. トラブルシューティング</h2>
+<ul>
+<li><strong>sdkmanager が <code>Warning: IO exception while downloading manifest</code> を繰り返す</strong>：プロキシに届いていないか、プロキシ側で拒否されています。<code>--verbose</code> を付け、<code>HTTPS_PROXY</code> の値と 3 つのオプションの組み合わせを確認します。</li>
+<li><strong>Gradle が <code>Connect timed out</code> で止まる</strong>：<code>https.proxyHost</code> の書き漏れ、または <code>~/.gradle/gradle.properties</code> に残った古い設定が優先されている可能性があります。<code>./gradlew --info</code> で接続先を確認しましょう。</li>
+<li><strong><code>407 Proxy Authentication Required</code></strong>：<code>proxyUser</code>／<code>proxyPassword</code> を <code>http.*</code> と <code>https.*</code> の両方に設定しているか確認します。NTLM の場合は <code>http.auth.ntlm.domain</code> も必要です。</li>
+<li><strong><code>PKIX path building failed</code></strong>：第 4 節のとおり、ビルドで実際に使っている JDK に社内 CA を登録します。</li>
+<li><strong>社内の Nexus や Artifactory までプロキシ経由になる</strong>：<code>http.nonProxyHosts</code> に社内ドメインを追加します。</li>
+</ul>
+<h2>まとめ</h2>
+<p>sdkmanager はコマンドラインオプションか大文字の <code>HTTPS_PROXY</code>、Android Studio は HTTP Proxy 画面、Gradle は <code>gradle.properties</code> の <code>systemProp</code>、TLS 検査への対応は JDK のトラストストア。この 4 か所を分けて考えれば、プロキシ配下の Android ビルドで迷うことはほとんどなくなります。</p>
+<p><a href="https://www.flaship.com">FlashIP</a> では、CI やテスト環境で HTTP／SOCKS5 プロキシを使うチームと日々やり取りしていますが、トラブルの多くは「どのプロセスがどの設定を読むか」を確かめるだけで解決します。プロキシ自体を疑う前に、まずはこの切り分けから始めてみてください。</p></body></html>

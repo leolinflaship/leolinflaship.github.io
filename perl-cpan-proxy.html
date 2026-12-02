@@ -1,0 +1,88 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>プロキシ環境で Perl モジュールを入れる：cpan・cpanm・cpm・Carton の設定と「ダウンロードするのは誰か」という落とし穴</title><style>body{max-width:760px;margin:2em auto;padding:0 1em;font-family:sans-serif;line-height:1.7}pre{background:#f4f4f4;padding:1em;overflow:auto}</style></head><body><h1>プロキシ環境で Perl モジュールを入れる：cpan・cpanm・cpm・Carton の設定と「ダウンロードするのは誰か」という落とし穴</h1><p><em>リオ・リン（Leo Lin）／<a href="https://www.flaship.com">FlashIP</a> プロダクトマネージャー（シンガポール）。開示：筆者はプロキシサービスを提供する FlashIP に勤務しています。</em></p>
+<p>社内ネットワークや CI のコンテナで Perl のモジュールを入れようとすると、「<code>cpan</code> で設定したはずのプロキシが使われていない」「<code>HTTPS_PROXY</code> を設定したのに <code>cpanm</code> だけ直接つなぎに行く」といった現象に出会うことがあります。原因の多くは Perl 側ではなく、実際にファイルを取ってくるプログラムにあります。CPAN のクライアントは自分で HTTP を話すとは限らず、環境に応じて wget、curl、LWP、HTTP::Tiny のどれかに処理を任せるため、どの設定が読まれるかもそれによって変わるのです。</p>
+<p>本記事では、Debian 上の Perl 5.40.1 に同梱された CPAN.pm 2.36、cpanm 1.7049、cpm v1.1.7、Carton v1.0.35（GNU Wget 1.25.0、curl 8.14.1）を使い、ローカルに立てた検証用プロキシでアクセスログを見ながら挙動を確認しました（2026年12月2日）。CPAN.pm については、執筆時点の最新版 2.41 のソースでも該当箇所が同じであることを確認しています。例として、社内プロキシを <code>proxy.example.co.jp:8080</code> とします。</p>
+<h2>1. まず「誰がダウンロードしているか」を確認する</h2>
+<p>各ツールのダウンロード方式は次のとおりです。</p>
+<ul>
+<li><strong>cpan（CPAN.pm）</strong>：Net::SSLeay と IO::Socket::SSL が使えれば HTTP::Tiny で取得し、なければ設定済みの外部コマンド（curl、次に wget）を呼びます。</li>
+<li><strong>cpanm</strong>：LWP、wget、curl、HTTP::Tiny の順に、最初に見つかったものを使います（公式ドキュメントに記載）。<code>--no-lwp</code>、<code>--no-wget</code>、<code>--no-curl</code> で候補から外せます。</li>
+<li><strong>cpm</strong>：HTTP::Tinyish 経由で利用可能なバックエンドを選びます。検証環境では curl が使われました。</li>
+<li><strong>Carton</strong>：内部で cpanm を呼び出すので、cpanm と同じ規則に従います。</li>
+</ul>
+<p><code>cpanm -v</code>（<code>--verbose</code>）を付けると冒頭に <code>You have /usr/bin/wget</code> のように使用するツールが表示されるので、トラブル時はまずここを見てください。</p>
+<h2>2. cpan（CPAN.pm）：o conf の設定と https_proxy の罠</h2>
+<p>CPAN.pm のプロキシ設定は、cpan シェルの <code>o conf</code> で行います。</p>
+<pre><code class="language-text">$ cpan
+cpan[1]&gt; o conf http_proxy http://proxy.example.co.jp:8080
+cpan[2]&gt; o conf no_proxy localhost,.example.co.jp
+cpan[3]&gt; o conf proxy_user myuser
+cpan[4]&gt; o conf commit
+</code></pre>
+<p><code>o conf init /proxy/</code> と打てば、プロキシ関連の項目だけを対話的に設定し直すこともできます。設定は <code>~/.cpan/CPAN/MyConfig.pm</code> に保存され、初回設定時の説明文にあるとおり、環境変数より設定ファイルの値が優先されます。また、初回の自動設定ではその時点の環境変数 <code>http_proxy</code> の値が既定値として取り込まれ、ファイルに保存されます。一時的に設定した環境変数が残り続けて「プロキシを外したのにまだ経由している」となるのはこのためで、その場合は <code>o conf http_proxy ""</code> で消してから <code>o conf commit</code> します。</p>
+<p>ここで注意したいのが、CPAN.pm の設定項目には <code>ftp_proxy</code>、<code>http_proxy</code>、<code>no_proxy</code> はあっても <code>https_proxy</code> がない点です。現在の既定のダウンロード先は <code>https://cpan.org/</code> ですが、<code>o conf http_proxy</code> の値がどう使われるかはダウンロード方式によって異なります。</p>
+<ul>
+<li><strong>HTTP::Tiny の場合</strong>：<code>http_proxy</code> の値が HTTP と HTTPS 共通のプロキシとして渡されるので、HTTPS もプロキシ経由になります。</li>
+<li><strong>curl の場合</strong>：CPAN.pm が <code>-x "http://proxy.example.co.jp:8080"</code> と <code>-U "ユーザー:パスワード"</code> をコマンドラインに付けて実行するため、設定ファイルだけで動きます。</li>
+<li><strong>wget の場合</strong>：プロキシ関連の引数は付きません。wget は自分で環境変数を読むので、<code>https_proxy</code> が export されていなければ HTTPS は直接接続になります。</li>
+</ul>
+<p>実際に、wget だけが設定された環境で <code>o conf http_proxy</code> のみを設定して実行すると、検証用プロキシには一件も接続が来ず、wget は <code>cpan.org</code> に直接つないでいました。同じ設定で環境変数 <code>https_proxy</code> を export すると、すべての取得がプロキシ経由になりました。どの方式が使われるか分からない環境では、設定ファイルと環境変数の両方を設定しておくのが確実です。</p>
+<pre><code class="language-bash">export http_proxy=http://proxy.example.co.jp:8080
+export https_proxy=http://proxy.example.co.jp:8080
+export no_proxy=localhost,.example.co.jp
+cpan Try::Tiny
+</code></pre>
+<p>もう一つ、curl または wget で取得するときに <code>proxy_user</code> が空だと、認証のないプロキシでも <code>Proxy authentication needed!</code> と表示されてユーザー名を尋ねられます。認証が不要なら Enter で進めて問題ありません。CI など対話できない環境では、プロンプトで止まらないように注意してください。なお、<code>proxy_pass</code> を保存すると <code>MyConfig.pm</code> に平文で書き込まれ、curl を使う場合はコマンドラインにも現れるため、他人と共有するマシンでは避けたほうがよいでしょう。</p>
+<h2>3. cpanm：既定の取得先が HTTP であることに注意</h2>
+<p>cpanm 1.7049 の既定の取得先は、モジュール検索に使う CPAN Meta DB（<code>http://cpanmetadb.plackperl.org/v1.0/</code>）も、ミラー（<code>http://www.cpan.org</code>）も、平文の HTTP です。そのため、<code>https_proxy</code> だけを設定していると、通信が <code>http_proxy</code> 側の設定（未設定なら直接接続）で行われます。平文の HTTP を通さないプロキシの配下では、取得先を HTTPS のミラーに固定するのが簡単です。</p>
+<pre><code class="language-bash">export https_proxy=http://proxy.example.co.jp:8080
+cpanm --from https://cpan.metacpan.org/ Try::Tiny
+
+# 毎回付けるのが面倒なら PERL_CPANM_OPT に入れる
+export PERL_CPANM_OPT=&quot;--from https://cpan.metacpan.org/&quot;
+</code></pre>
+<p><code>--from</code>（<code>-M</code>）は指定したミラーとそのインデックス「だけ」を使うオプションで、Meta DB への問い合わせも行いません。検証では、このオプションを付けると通信が <code>cpan.metacpan.org:443</code> への CONNECT だけになりました。</p>
+<p>環境変数の大文字・小文字にも気をつける必要があります。wget は小文字の <code>https_proxy</code> を読みますが、大文字の <code>HTTPS_PROXY</code> だけを設定した状態では、プロキシを使わず直接接続しました。一方、<code>--no-wget</code> で curl を使わせると大文字の <code>HTTPS_PROXY</code> も読まれました。CI ランナーなどで大文字の変数しか設定されていない場合は、小文字の変数も同じ値で設定しておきましょう。<code>no_proxy</code> はドメインの末尾一致で、<code>no_proxy=metacpan.org</code> とすると <code>cpan.metacpan.org</code> は直接接続になりました。</p>
+<p>認証付きプロキシは、URL にユーザー名とパスワードを含めます。パスワードに <code>@</code> や <code>:</code> が含まれる場合は、パーセントエンコードが必要です。</p>
+<pre><code class="language-bash">export https_proxy=http://myuser:mypass@proxy.example.co.jp:8080
+</code></pre>
+<p>資格情報が間違っていると、wget 経由では <code>Proxy tunneling failed: Proxy Authentication Required</code> と表示され、続いて <code>Couldn't find module or a distribution</code> で終了します。後者だけを見るとモジュール名の誤りに見えるので、<code>-v</code> で直前の行まで確認してください。</p>
+<h3>SOCKS5 しかない場合</h3>
+<p>wget は SOCKS に対応していないため、<code>https_proxy=socks5h://...</code> を設定すると <code>Error parsing proxy URL socks5h://127.0.0.1:1080: Unsupported scheme.</code> で失敗します。curl は環境変数でも <code>socks5h://</code> を解釈するので、wget を外せば SOCKS5 経由で動きます。<code>socks5h</code> は名前解決もプロキシ側で行わせる指定です。</p>
+<pre><code class="language-bash">export https_proxy=socks5h://127.0.0.1:1080
+cpanm --no-wget --from https://cpan.metacpan.org/ Try::Tiny
+</code></pre>
+<h2>4. cpm と Carton</h2>
+<p>cpm v1.1.7 は、Meta DB（<code>cpanmetadb.plackperl.org</code>）にもミラー（<code>cpan.metacpan.org</code>）にも最初から HTTPS で接続するので、<code>https_proxy</code> を設定するだけで済みました。検証環境では curl が使われ、<code>https_proxy</code> と <code>HTTPS_PROXY</code> のどちらでもプロキシを経由しました。</p>
+<pre><code class="language-bash">export https_proxy=http://proxy.example.co.jp:8080
+cpm install -L local Try::Tiny
+</code></pre>
+<p>Carton（<code>carton install</code>）は内部で cpanm を呼ぶため、環境変数の扱いは第 3 節と同じです。ただし Carton v1.0.35 の既定ミラーは <code>http://cpan.metacpan.org/</code> なので、HTTPS で取得したい場合は環境変数 <code>PERL_CARTON_MIRROR</code> で指定します。</p>
+<pre><code class="language-bash">export https_proxy=http://proxy.example.co.jp:8080
+export PERL_CARTON_MIRROR=https://cpan.metacpan.org/
+carton install
+</code></pre>
+<h2>5. TLS 検査を行うプロキシと CA 証明書</h2>
+<p>HTTPS の中身を復号して検査するプロキシの配下では、証明書の検証エラーが出ます。プロキシの設定ではなく、社内のルート CA を信頼していないことが原因です。wget と curl は OS の証明書ストアを使うので、Debian や Ubuntu なら CA 証明書を <code>/usr/local/share/ca-certificates/</code> に <code>.crt</code> の拡張子で置き、<code>update-ca-certificates</code> を実行します。</p>
+<pre><code class="language-bash">sudo cp corp-root-ca.crt /usr/local/share/ca-certificates/
+sudo update-ca-certificates
+</code></pre>
+<p>HTTP::Tiny を使う場合は少し事情が違います。Perl 5.40 同梱の HTTP::Tiny 0.088 は、環境変数 <code>SSL_CERT_FILE</code> が設定されていればそのファイルを使い、なければ Mozilla::CA モジュール、それもなければ OS の証明書バンドルの順に探します。Mozilla::CA が入っていると OS に追加した CA が使われないので、その場合は <code>SSL_CERT_FILE</code> で社内 CA を含むバンドルを指定してください。</p>
+<h2>6. CI での設定例</h2>
+<p>Dockerfile や CI のジョブでは、方式に依存しないよう小文字と大文字の両方を設定し、取得先を HTTPS に固定しておくと安定します。</p>
+<pre><code class="language-bash">export http_proxy=http://proxy.example.co.jp:8080
+export https_proxy=$http_proxy HTTP_PROXY=$http_proxy HTTPS_PROXY=$http_proxy
+export no_proxy=localhost,.example.co.jp NO_PROXY=$no_proxy
+export PERL_CPANM_OPT=&quot;--from https://cpan.metacpan.org/&quot;
+cpanm --notest --installdeps .
+</code></pre>
+<h2>7. トラブルシューティング</h2>
+<ul>
+<li><strong>cpan で設定したのにプロキシを経由しない</strong>：ダウンロード方式が wget ではないか確認し、<code>https_proxy</code> を export します。<code>o conf wget</code> と <code>o conf curl</code> で設定値を確認できます。</li>
+<li><strong>プロキシを外したのにまだ経由している</strong>：<code>~/.cpan/CPAN/MyConfig.pm</code> の <code>http_proxy</code> が残っています。<code>o conf http_proxy ""</code> と <code>o conf commit</code> を実行します。</li>
+<li><strong>cpanm が <code>Couldn't find module or a distribution</code> で終わる</strong>：<code>-v</code> で直前のエラーを確認します。HTTP を通さないプロキシ、407、大文字の変数しかない、のいずれかであることが多いです。</li>
+<li><strong>CI で cpan が止まる</strong>：<code>proxy_user</code> が空のため、ユーザー名の入力待ちになっている可能性があります。</li>
+<li><strong>証明書エラー</strong>：第 5 節のとおり、使われている方式に合わせて CA を登録します。</li>
+</ul>
+<h2>まとめ</h2>
+<p>Perl のモジュール導入でプロキシが効かないときは、まず「実際にダウンロードしているのは wget、curl、HTTP::Tiny のどれか」を確認してください。cpan は設定ファイルの <code>http_proxy</code> に加えて環境変数の <code>https_proxy</code>、cpanm と Carton は小文字の環境変数と HTTPS のミラー指定、cpm は <code>https_proxy</code> だけ。この違いを押さえておけば、ほとんどのケースは切り分けられます。</p>
+<p><a href="https://www.flaship.com">FlashIP</a> では、開発環境や CI で HTTP／SOCKS5 プロキシを使うチームとやり取りすることがありますが、こうしたトラブルの多くはプロキシ側ではなく、クライアントがどの設定を読んでいるかの問題です。まずはツールの詳細ログで実際の接続先を確認するところから始めてみてください。</p></body></html>

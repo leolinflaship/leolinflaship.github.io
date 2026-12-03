@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>プロキシ環境でZigの依存パッケージを取得する：zig fetch・build.zig.zon・https_proxyの落とし穴と確実な回避策</title>
+</head>
+<body>
+<p>Leo Lin（<a href="https://www.flaship.com">FlashIP</a> プロダクトマネージャー、シンガポール）。開示：筆者はプロキシサービスを提供するFlashIPに勤務しています。</p>
+<p>Zigで少し本格的なものを書き始めると、<code>build.zig.zon</code> に依存パッケージを追加して <code>zig build</code> する場面が必ず出てきます。ところが社内ネットワークで試すと、<code>zig fetch</code> が <code>bad HTTP response code: '400 Bad Request'</code> や <code>'502 Bad Gateway'</code> で止まってしまう。curlでは同じURLが問題なく落とせるので、プロキシの設定ミスを疑って何度も環境変数を見直すことになります。</p>
+<p>結論から書くと、これは設定ミスではありません。Zig 0.17.1（2026年11月2日リリース、本記事執筆時点の最新安定版）の標準HTTPクライアントには、HTTPプロキシ経由でHTTPSに接続するときにTLSを張らないという既知の不具合があり、修正はまだ取り込まれていません。この記事では、Zigがどの環境変数を読むのか、どこで失敗するのか、そして現時点で確実に依存を取得する方法を、ソースコードの確認と手元の検証結果をもとに整理します。例の <code>proxy.example.co.jp:8080</code> は自分の環境のプロキシに置き換えてください。</p>
+<h2>1. Zigの通信は誰が担当しているか</h2>
+<p>Zigのパッケージマネージャーは、外部のコマンドに頼らずすべてを自前で処理します。</p>
+<ul>
+<li><code>zig fetch &lt;URL&gt;</code> と <code>zig build</code>（または <code>zig build --fetch</code>）の依存取得は、標準ライブラリの <code>std.http.Client</code> で行われます。</li>
+<li><code>git+https://</code> で指定した依存も、システムのgitコマンドは使いません。Zigがgitのスマートプロトコルを自前で実装していて、通信は同じ <code>std.http.Client</code> を通ります。そのため <code>git config --global http.proxy</code> を設定しても、Zigの依存取得には何の影響もありません。</li>
+<li>0.17系では、ビルドシステム本体（<code>lib/compiler/Maker</code>）が初回実行時にコンパイルされます。初めての <code>zig build</code> や <code>zig fetch</code> が1分以上CPUを使って止まったように見えるのはこのためで、ネットワークの問題ではありません。</li>
+</ul>
+<p>つまり、Zigのプロキシ対応は「<code>std.http.Client</code> が何をするか」でほぼ決まります。</p>
+<h2>2. Zigが読む環境変数</h2>
+<p><code>lib/std/http/Client.zig</code> の <code>initDefaultProxies</code> を読むと、プロキシは次の順番で探されます。</p>
+<pre><code class="language-text">HTTP接続用:  http_proxy → HTTP_PROXY → all_proxy → ALL_PROXY
+HTTPS接続用: https_proxy → HTTPS_PROXY → all_proxy → ALL_PROXY
+</code></pre>
+<p>小文字が先に評価され、空文字の変数は飛ばされます。設定ファイルやコマンドラインオプションでプロキシを指定する方法はなく、環境変数だけが手段です。</p>
+<p>注意したい点がいくつかあります。</p>
+<ul>
+<li><strong>スキームを省略すると失敗します。</strong> <code>https_proxy=proxy.example.co.jp:8080</code> のように書くと、<code>error: UriMissingHost</code> で止まります。必ず <code>http://proxy.example.co.jp:8080</code> と書いてください。</li>
+<li><strong>SOCKS5は対応していません。</strong> 受け付けるスキームは <code>http</code> と <code>https</code>（およびWebSocket用の <code>ws</code> / <code>wss</code>）だけです。<code>https_proxy=socks5://...</code> と書くとエラーにならず、プロキシが「なかったこと」にされて直接接続を試みます。手元の検証でも、直接出られる環境では何事もなく成功してしまい、プロキシを通っていないことに気づきにくい挙動でした。</li>
+<li><strong>NO_PROXY / no_proxy は読みません。</strong> 標準ライブラリにこの変数を処理するコードはありません。社内ミラーだけ直接つなぎたい、という使い分けはできません。</li>
+<li><strong>認証情報はURLに含めます。</strong> <code>http://user:pass@proxy.example.co.jp:8080</code> の形式でBasic認証の値が作られます。ただし、後述の理由で現状は認証付きプロキシもうまく通りません。</li>
+</ul>
+<h2>3. 最大の落とし穴：HTTPSがプロキシを通らない</h2>
+<p>いちばん重要なのがここです。HTTPSの接続先に対して、Zigはプロキシに <code>CONNECT host:443</code> を送り、<code>200 Connection established</code> を受け取るところまでは正しく動きます。ところが、そのトンネルの上でTLSのハンドシェイクをせず、平文のHTTPリクエストをそのまま送ってしまいます。接続先のサーバーやプロキシから見ると「HTTPSのポートに平文が来た」状態なので、環境によって次のようなエラーになります。</p>
+<pre><code class="language-text">error: bad HTTP response code: '400 Bad Request'
+error: bad HTTP response code: '500 Internal Server Error'
+error: bad HTTP response code: '502 Bad Gateway'
+error: invalid HTTP response: HttpConnectionClosing
+</code></pre>
+<p>この問題はGitHub時代の issue #19878（Zig 0.12.0で報告）から続いていて、現在はCodebergの issue #35294「connectProxied does not upgrade connection to TLS after CONNECT tunnel」で追跡されています。修正のプルリクエスト #36484 も出ていますが、2026年12月3日時点ではどちらもオープンのままです。0.17.1のソースでも、<code>connectProxied</code> はプロキシ側のプロトコル（<code>.plain</code>）で接続を作り、TLSに切り替えずに返していることを確認できます。</p>
+<p>筆者の手元（Debian 13、Zig 0.17.1公式バイナリ、ローカルのtinyproxy）でも、次の結果になりました。</p>
+<ul>
+<li><code>https_proxy=http://127.0.0.1:8888 zig fetch https://codeload.github.com/...</code> → プロキシのログには <code>CONNECT codeload.github.com:443</code> が記録されるが、<code>zig fetch</code> は <code>502 Bad Gateway</code> で失敗</li>
+<li>同じプロキシ経由のcurlは <code>200</code> で成功</li>
+<li>認証付きプロキシでは、<code>CONNECT</code> に <code>Proxy-Authorization</code> ヘッダーが付かず、URLに認証情報を入れても <code>407 Proxy Authentication Required</code> で失敗</li>
+</ul>
+<p>つまり、<strong>Zig 0.17.1では、プロキシ経由でHTTPSの依存を取得する方法は事実上ありません。</strong> 環境変数をいくら調整しても解決しないので、取得の経路そのものを変える必要があります。</p>
+<h2>4. 回避策A：直接出られるならZigにだけプロキシを見せない</h2>
+<p>社内ネットワークによっては、プロキシは「推奨」されているだけで、GitHubなどへの直接接続も許可されていることがあります。シェルの初期化ファイルで <code>https_proxy</code> が全体に設定されているせいで、かえってZigが失敗しているケースです。その場合は、Zigを実行するときだけ変数を外します。</p>
+<pre><code class="language-bash">env -u https_proxy -u HTTPS_PROXY -u http_proxy -u HTTP_PROXY \
+    -u all_proxy -u ALL_PROXY \
+    zig build --fetch
+</code></pre>
+<p><code>all_proxy</code> も読まれるので、忘れずに外してください。CIではジョブ単位でこれらの変数を空にしておくのが簡単です。</p>
+<h2>5. 回避策B：curlで取得して、Zigのキャッシュに入れる</h2>
+<p>直接接続が許されていない環境では、ダウンロードはcurlに任せ、Zigにはローカルから読み込ませます。ポイントは、Zigの依存が<strong>URLではなくハッシュで識別される</strong>ことです。<code>build.zig.zon</code> の <code>.url</code> は「どこから取れるか」のヒントにすぎず、同じハッシュのパッケージが手元にあれば、Zigはネットワークに一切アクセスしません。</p>
+<p>手順は次のとおりです。</p>
+<pre><code class="language-bash"># 1. プロキシ経由でアーカイブを取得（curlはCONNECT後に正しくTLSを張る）
+URL=https://codeload.github.com/ziglibs/known-folders/tar.gz/refs/heads/master
+curl -fL -x http://proxy.example.co.jp:8080 -o pkg.tar.gz &quot;$URL&quot;
+
+# 2. 最上位のディレクトリを1階層外して展開
+mkdir pkg &amp;&amp; tar xzf pkg.tar.gz --strip-components=1 -C pkg
+
+# 3. ディレクトリをZigのキャッシュに登録し、ハッシュを表示
+zig fetch ./pkg
+# =&gt; known_folders-0.0.0-Fy-PJiLLAABzqCdF6GWFmE36oCwioOh6Uxj4FF1Neanr
+</code></pre>
+<p>表示されたハッシュを、元のURLと一緒に <code>build.zig.zon</code> に書きます。</p>
+<pre><code class="language-zig">.dependencies = .{
+    .known_folders = .{
+        .url = &quot;https://codeload.github.com/ziglibs/known-folders/tar.gz/refs/heads/master&quot;,
+        .hash = &quot;known_folders-0.0.0-Fy-PJiLLAABzqCdF6GWFmE36oCwioOh6Uxj4FF1Neanr&quot;,
+    },
+},
+</code></pre>
+<p>これで <code>zig build --fetch</code> を実行すると、キャッシュから依存が解決されます。筆者の検証では、わざと存在しないプロキシ（<code>https_proxy=http://127.0.0.1:1</code>）を設定した状態でも成功し、ネットワークに出ていないことを確認できました。直接取得した場合と同じハッシュになることも確認済みです。</p>
+<p>一点注意があります。手順2で展開せずに <code>zig fetch ./pkg.tar.gz</code> とアーカイブを直接渡すと、0.17.1ではキャッシュの中身の階層が1段ずれ、その後の <code>zig build</code> で <code>hash mismatch</code> エラーになりました。URLから取得するとき、Zigは最上位のディレクトリが1つだけなら自動で取り除きますが、ローカルのアーカイブを登録したときはその処理が一致しないようです。ディレクトリに展開してから <code>zig fetch</code> に渡すほうが確実です。</p>
+<p><code>git+https://</code> で指定された依存も、考え方は同じです。プロキシ経由で <code>git clone</code> し、<code>.zon</code> に書かれたコミットをチェックアウトしてから、<code>.git</code> ディレクトリを含まない形で書き出してから（たとえば <code>git archive</code> で書き出して展開する）<code>zig fetch</code> に渡します。登録後に表示されたハッシュが <code>.zon</code> の値と一致するかを必ず確認してください。一致しなければ、Zigはその依存を使いません。</p>
+<h2>6. 回避策C：zig-pkg をチームやCIで共有する</h2>
+<p>0.17系では、取得した依存がプロジェクト直下の <code>zig-pkg/</code> ディレクトリにも展開されます。グローバルキャッシュ（Linuxでは既定で <code>~/.cache/zig/p/</code>）を消しても、<code>zig-pkg/</code> に同じハッシュのディレクトリがあれば、<code>zig build</code> はそれを使ってネットワークなしで完了しました。</p>
+<p>これを利用すると、運用はかなり楽になります。</p>
+<ul>
+<li>ネットワークに出られるマシンで一度 <code>zig build --fetch</code> を実行し、<code>zig-pkg/</code> をCIのキャッシュやアーティファクトとして保存する</li>
+<li>閉じたネットワークのビルド環境には、<code>zig-pkg/</code> ごと持ち込む</li>
+<li>置き場所を変えたいときは <code>--pkg-dir [path]</code> オプション、または <code>ZIG_LOCAL_PKG_DIR</code> 環境変数を使う。グローバルキャッシュの場所は <code>ZIG_GLOBAL_CACHE_DIR</code> で変えられる</li>
+</ul>
+<p>ディストリビューションのパッケージングのように、取得を完全に禁止したい場合は <code>zig build --system [pkgdir]</code> が使えます。ヘルプの説明どおり、このオプションを付けるとパッケージの取得そのものが無効になり、指定したディレクトリにある依存だけでビルドします。</p>
+<h2>7. Zig本体のダウンロード</h2>
+<p>Zigのツールチェーン自体は、公式サイトの配布ページからアーカイブを取得するだけなので、curlで普通にプロキシを通せます。</p>
+<pre><code class="language-bash">curl -fL -x http://proxy.example.co.jp:8080 \
+  -O https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+tar xf zig-x86_64-linux-0.17.1.tar.xz
+</code></pre>
+<p>バージョンごとのURLは <code>https://ziglang.org/download/index.json</code> で確認できます。配布ページには署名ファイル（<code>.minisig</code>）も用意されているので、社内で再配布する場合は検証してから置くと安心です。</p>
+<h2>8. TLSインスペクションと社内CA証明書</h2>
+<p>プロキシとは別に、透過型のTLSインスペクション装置がある環境では、証明書エラーが出ることがあります。Zigは独自のTLS実装を使い、OSの証明書ストアを読みます。</p>
+<ul>
+<li>Linuxでは、<code>/etc/ssl/certs/ca-certificates.crt</code>（Debian/Ubuntu）、<code>/etc/pki/tls/certs/ca-bundle.crt</code>（Fedora/RHEL）などの決まったパスを順に探します。<code>SSL_CERT_FILE</code> のような環境変数は参照しません。社内CAは <code>update-ca-certificates</code> や <code>update-ca-trust</code> でOSのバンドルに追加してください。</li>
+<li>macOSはキーチェーン、Windowsはシステムの証明書ストアから読み込みます。</li>
+</ul>
+<p>curlでは <code>--cacert</code> を付ければ通るのにZigでは通らない、という場合は、OSのバンドルに社内CAが入っていないことを疑うのが近道です。</p>
+<h2>9. トラブルシューティング</h2>
+<table>
+<thead>
+<tr>
+<th>症状</th>
+<th>主な原因</th>
+<th>対処</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>400</code> / <code>500</code> / <code>502</code> で失敗、curlは成功</td>
+<td>HTTPS over HTTPプロキシの既知の不具合</td>
+<td>回避策A〜C</td>
+</tr>
+<tr>
+<td><code>HttpConnectionClosing</code></td>
+<td>同上（プロキシが接続を切る場合）</td>
+<td>回避策A〜C</td>
+</tr>
+<tr>
+<td><code>407 Proxy Authentication Required</code></td>
+<td>CONNECTに認証ヘッダーが付かない</td>
+<td>回避策B・C</td>
+</tr>
+<tr>
+<td><code>UriMissingHost</code></td>
+<td>プロキシURLのスキーム省略</td>
+<td><code>http://</code> を付ける</td>
+</tr>
+<tr>
+<td>プロキシを設定したのにログに出ない</td>
+<td><code>socks5://</code> を指定している</td>
+<td>Zigは無視して直接接続する</td>
+</tr>
+<tr>
+<td><code>hash mismatch</code></td>
+<td>アーカイブを直接 <code>zig fetch</code> した、または <code>.url</code> の中身が変わった</td>
+<td>展開してから登録、ハッシュを確認</td>
+</tr>
+<tr>
+<td>初回だけ1分以上止まる</td>
+<td>ビルドシステムのコンパイル</td>
+<td>待つ（2回目以降はキャッシュされる）</td>
+</tr>
+</tbody>
+</table>
+<h2>まとめ</h2>
+<ul>
+<li>Zigの依存取得は <code>std.http.Client</code> が担当し、<code>http_proxy</code> / <code>https_proxy</code> / <code>all_proxy</code>（小文字優先）だけを読む。NO_PROXYとSOCKS5は非対応</li>
+<li>0.17.1では、HTTPプロキシ経由のHTTPS取得は既知の不具合で失敗する（Codeberg #35294、修正PR #36484はオープン）</li>
+<li>直接出られるならZigにだけプロキシ変数を見せない</li>
+<li>出られないなら、curlで取得して展開し、<code>zig fetch ./dir</code> でキャッシュに登録する。依存はハッシュで解決されるので、<code>.url</code> は書き換えなくてよい</li>
+<li><code>zig-pkg/</code> を共有すれば、CIや閉じた環境でもネットワークなしでビルドできる</li>
+</ul>
+<p>修正が取り込まれれば環境変数だけで済むようになるはずなので、新しいリリースが出たらissueの状態を確認してみてください。なお、社内プロキシではなく、海外リージョンからの到達性確認などのために外部のHTTPプロキシを使う場合も、Zigに関する制約は同じです。プロキシの種類や選び方については <a href="https://www.flaship.com">FlashIP</a> のサイトでも紹介しています。</p>
+</body>
+</html>

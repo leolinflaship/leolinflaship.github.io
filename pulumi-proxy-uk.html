@@ -1,0 +1,72 @@
+<p><em>Leo Lin, Product Manager, <a href="https://www.flaship.com">FlashIP</a> (Сінгапур). Розкриття інтересів: я працюю у FlashIP, компанії, яка надає проксі-сервіси.</em></p>
+<p>Типова картина в корпоративній мережі: <code>pulumi login</code> проходить, а <code>pulumi up</code> або зависає на етапі <code>Previewing update</code> без жодного ресурсу, або падає з <code>error downloading provider ... proxyconnect tcp: i/o timeout</code>. Причина в тому, що Pulumi складається з кількох процесів: CLI на Go, мовного хоста (Node.js, Python, Go, .NET тощо) і плагінів-провайдерів. Кожен із них ходить у мережу по-своєму, і кожен читає налаштування проксі по-своєму.</p>
+<p>Нижче зібрано те, що підтверджується офіційною документацією Pulumi (сторінки «Environment variables» і «Connection issues») та вихідним кодом репозиторію pulumi/pulumi (<code>sdk/go/common/workspace/plugins.go</code>, <code>pkg/cmd/pulumi/plugin/plugin_install.go</code>). На момент написання остання версія CLI — v3.279.0. Я не перевіряв кожну комбінацію за реальним проксі, тож звіряйте деталі зі своєю версією (<code>pulumi version</code>).</p>
+<h2>Куди ходить Pulumi</h2>
+<p>Для запиту на відкриття доступу команді безпеки знадобиться такий список:</p>
+<ul>
+<li><code>https://api.pulumi.com</code> — API Pulumi Cloud, якщо стан зберігається там (документація окремо наголошує, що CLI не використовує <code>app.pulumi.com</code>; він потрібен лише для веб-консолі в браузері);</li>
+<li><code>github.com</code> і <code>api.github.com</code> — звідти CLI спершу пробує завантажити офіційні плагіни;</li>
+<li><code>get.pulumi.com</code> — резервне джерело плагінів, якщо GitHub недоступний;</li>
+<li>реєстри пакетів вашої мови (npm, PyPI, NuGet, Go proxy) і, звісно, API самої хмари.</li>
+</ul>
+<p>Увесь трафік іде через HTTPS на порт 443.</p>
+<h2>Змінні середовища для CLI</h2>
+<p>CLI написаний на Go, а плагіни завантажуються через <code>http.DefaultClient</code>. Отже, діють стандартні правила Go: для HTTPS-адрес береться <code>HTTPS_PROXY</code> (або <code>https_proxy</code>), для HTTP — <code>HTTP_PROXY</code> (або <code>http_proxy</code>); якщо задано обидва варіанти, перевагу має версія великими літерами. На відміну від деяких інших утиліт, Go не підставляє <code>HTTP_PROXY</code> для HTTPS-запитів, тому потрібні обидві змінні.</p>
+<pre><code class="language-bash">export HTTP_PROXY=http://proxy.firma.ua:8080
+export HTTPS_PROXY=http://proxy.firma.ua:8080
+export NO_PROXY=localhost,127.0.0.1,.firma.ua
+
+pulumi preview
+</code></pre>
+<p>Зверніть увагу: <code>HTTPS_PROXY</code> теж починається з <code>http://</code>. Назва змінної описує тип трафіку, а не протокол самого проксі. Корпоративні проксі здебільшого є звичайними HTTP-проксі, які пропускають HTTPS методом <code>CONNECT</code>. Якщо проксі вимагає автентифікації, вкажіть логін і пароль в URL (<code>http://user:pass@proxy.firma.ua:8080</code>), закодувавши спецсимволи у відсоткове кодування.</p>
+<h2>Чому <code>pulumi up</code> «нічого не робить»</h2>
+<p>CLI, мовний хост і провайдери спілкуються між собою через gRPC на <code>127.0.0.1</code>. Документація Pulumi прямо радить додати <code>127.0.0.1</code> і <code>localhost</code> до винятків проксі. Сам Go ніколи не надсилає через проксі запити до <code>localhost</code> і loopback-адрес, а от мовні хости мають власні правила.</p>
+<p>Найпомітніший приклад — Node.js. Бібліотека <code>@grpc/grpc-js</code> читає лише змінні малими літерами: спершу <code>grpc_proxy</code>, потім <code>https_proxy</code>, потім <code>http_proxy</code>, а винятки бере з <code>no_grpc_proxy</code> або <code>no_proxy</code>. Якщо у вас задано <code>https_proxy</code>, але <code>no_proxy</code> не містить <code>127.0.0.1</code>, внутрішні виклики gRPC можуть піти в корпоративний проксі й зависнути. Крім того, grpc-js підтримує тільки проксі зі схемою <code>http:</code>; значення на зразок <code>https_proxy=https://...</code> дає помилку <code>"https:" scheme not supported in proxy URI</code>.</p>
+<p>Надійний варіант — задати обидва регістри однаково:</p>
+<pre><code class="language-bash">export http_proxy=$HTTP_PROXY
+export https_proxy=$HTTPS_PROXY
+export no_proxy=$NO_PROXY
+export no_grpc_proxy=localhost,127.0.0.1
+</code></pre>
+<p>У Docker-образах для Automation API це особливо важливо: змінні з <code>ENV</code> у Dockerfile часто задають лише малими літерами, а адреса проксі всередині контейнера може відрізнятися від тієї, що працює на хост-машині.</p>
+<h2>Внутрішнє дзеркало плагінів</h2>
+<p>Якщо доступ до GitHub закритий, плагіни можна роздавати з внутрішнього сервера (Artifactory, Nexus або звичайний статичний HTTP-сервер). Змінна <code>PULUMI_PLUGIN_DOWNLOAD_URL_OVERRIDES</code> приймає пари <code>regexp=URL</code>, розділені комами. Регулярний вираз зіставляється з URL джерела плагіна, а іменовані групи можна підставити в нову адресу:</p>
+<pre><code class="language-bash">export PULUMI_PLUGIN_DOWNLOAD_URL_OVERRIDES='^github://api.github.com/(?P&lt;org&gt;[^/]+)/(?P&lt;repo&gt;[^/]+)=https://mirror.firma.ua/pulumi/${org}/${repo},^https://get.pulumi.com=https://mirror.firma.ua/pulumi/get'
+</code></pre>
+<p>На дзеркалі архіви мають лежати під стандартними назвами на зразок <code>pulumi-resource-aws-v7.0.0-linux-amd64.tar.gz</code>, як у релізах на GitHub.</p>
+<p>Можна також встановити плагін вручну, з конкретного сервера або з локального архіву:</p>
+<pre><code class="language-bash">pulumi plugin install resource aws 7.0.0 --server https://mirror.firma.ua/pulumi
+pulumi plugin install resource aws 7.0.0 --file ./pulumi-resource-aws-v7.0.0-linux-amd64.tar.gz
+</code></pre>
+<p>Плагіни зберігаються в <code>~/.pulumi/plugins</code> (або в <code>$PULUMI_HOME</code>, якщо змінну задано), тож для CI цей каталог зручно кешувати. <code>PULUMI_DISABLE_AUTOMATIC_PLUGIN_ACQUISITION=true</code> вимикає автоматичне завантаження, і відсутній плагін одразу дає зрозумілу помилку замість очікування мережі.</p>
+<p>Якщо завантаження з GitHub упирається в ліміт запитів (через спільний NAT проксі це трапляється часто), задайте <code>GITHUB_TOKEN</code>: CLI додає його до запитів до GitHub API.</p>
+<h2>Шаблони та перевірка оновлень</h2>
+<p><code>pulumi new</code> бере шаблони з <code>https://github.com/pulumi/templates.git</code>. Змінна <code>PULUMI_TEMPLATE_GIT_REPOSITORY</code> дає змогу вказати внутрішній Git-репозиторій або локальний шлях. <code>PULUMI_SKIP_UPDATE_CHECK=true</code> вимикає перевірку нової версії CLI, яка в закритих мережах лише додає тайм-аути.</p>
+<h2>Сертифікати CA при TLS-інспекції</h2>
+<p>Якщо проксі розшифровує TLS, кожен процес має довіряти кореневому CA компанії. CLI на Go використовує системне сховище сертифікатів: на Linux досить додати CA через <code>update-ca-certificates</code> (або задати <code>SSL_CERT_FILE</code>), на macOS і Windows — у системне сховище. Node.js-програмі потрібна змінна <code>NODE_EXTRA_CA_CERTS</code>, бо Node не читає системне сховище за замовчуванням:</p>
+<pre><code class="language-bash">sudo cp firma-root-ca.crt /usr/local/share/ca-certificates/
+sudo update-ca-certificates
+export NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/firma-root-ca.crt
+</code></pre>
+<p>Провайдери — це окремі процеси, які успадковують середовище CLI. Більшість із них написані на Go, тож ті самі <code>HTTPS_PROXY</code>, <code>NO_PROXY</code> і системні сертифікати діють і на виклики хмарних API.</p>
+<h2>Діагностика</h2>
+<pre><code class="language-bash">pulumi preview --logtostderr -v=9 2&gt;&amp;1 | grep -i -E &quot;plugin|proxy|download&quot;
+</code></pre>
+<p>На рівні <code>-v=9</code> CLI записує повний URL завантаження плагіна (облікові дані в ньому маскуються), тож одразу видно, яке джерело використовується і чи спрацювало перевизначення.</p>
+<h2>Короткий чек-лист</h2>
+<ol>
+<li>Чи відкривається <code>https://api.pulumi.com</code> через <code>curl</code> з того самого терміналу?</li>
+<li>Чи задано <code>HTTPS_PROXY</code> і <code>HTTP_PROXY</code> (для Node.js — також малими літерами)?</li>
+<li>Чи є <code>localhost,127.0.0.1</code> у <code>NO_PROXY</code> / <code>no_proxy</code>?</li>
+<li>Чи задано дзеркало плагінів або чи є плагіни в <code>~/.pulumi/plugins</code>?</li>
+<li>Помилки <code>x509</code>? Перевірте системне сховище CA і <code>NODE_EXTRA_CA_CERTS</code>.</li>
+</ol>
+<h2>Джерела</h2>
+<ul>
+<li>Pulumi, Environment variables: https://www.pulumi.com/docs/iac/cli/environment-variables/</li>
+<li>Pulumi, Connection issues: https://www.pulumi.com/docs/iac/operations/troubleshooting/connection-issues/</li>
+<li>Вихідний код Pulumi (plugins.go, plugin_install.go): https://github.com/pulumi/pulumi</li>
+<li>grpc-js, http_proxy.ts: https://github.com/grpc/grpc-node/blob/master/packages/grpc-js/src/http_proxy.ts</li>
+</ul>
+<h2>Підсумок</h2>
+<p>У Pulumi одночасно працюють кілька мережевих клієнтів. CLI на Go читає <code>HTTPS_PROXY</code>/<code>HTTP_PROXY</code> і <code>NO_PROXY</code>, Node.js-хост через grpc-js — лише змінні малими літерами, а внутрішній gRPC на <code>127.0.0.1</code> взагалі не має йти через проксі. Додайте дзеркало плагінів через <code>PULUMI_PLUGIN_DOWNLOAD_URL_OVERRIDES</code>, корпоративний CA, і <code>pulumi up</code> за проксі працюватиме так само передбачувано, як без нього.</p>
